@@ -12,6 +12,9 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: clojure
     steps:
       - name: Checkout code
         uses: actions/checkout@v4

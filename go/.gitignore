@@ -1,0 +1,18 @@
+# ビルド成果物（go build で作られる実行ファイル）
+/bin/
+*.exe
+*.test
+
+# テスト・計測の出力
+*.out
+*.prof
+coverage.*
+
+# 手元で動かしたときのデータディレクトリ・WAL
+/data/
+*.log
+
+# エディタ・OS
+.idea/
+.vscode/
+.DS_Store
