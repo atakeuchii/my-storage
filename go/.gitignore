@@ -11,6 +11,7 @@ coverage.*
 # 手元で動かしたときのデータディレクトリ・WAL
 /data/
 *.log
+scratch_test.go
 
 # エディタ・OS
 .idea/
