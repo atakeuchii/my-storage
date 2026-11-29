@@ -1,0 +1,35 @@
+name: Go
+
+on:
+  pull_request:
+    paths: ['go/**', '.github/workflows/go.yml']
+  push:
+    branches: [master]
+    paths: ['go/**', '.github/workflows/go.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: go
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache: false
+
+      - name: gofmt
+        run: test -z "$(gofmt -l .)"
+
+      - name: vet
+        run: go vet ./...
+
+      - name: test
+        run: go test -race ./...
