@@ -3,9 +3,12 @@ package storage
 import (
 	"bytes"
 	"errors"
+	"os"
+	"path/filepath"
 
 	"github.com/atakeuchii/my-storage/go/internal/base"
 	"github.com/atakeuchii/my-storage/go/internal/memtable"
+	"github.com/atakeuchii/my-storage/go/internal/wal"
 )
 
 // ErrNotFound は、キーが存在しないときに Get が返すエラー。
@@ -22,6 +25,7 @@ type DB struct {
 	dir  string
 	opts options
 	mem  *memtable.Memtable
+	wal  *wal.Writer
 }
 
 // Open は dir を保存先とする DB を開く。
@@ -30,17 +34,35 @@ func Open(dir string, opts ...Option) (*DB, error) {
 	for _, opt := range opts {
 		opt(&o)
 	}
+
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	w, err := wal.Create(filepath.Join(dir, "wal.log"), o.syncEvery)
+	if err != nil {
+		return nil, err
+	}
+
 	return &DB{
 		dir:  dir,
 		opts: o,
 		mem:  memtable.New(),
+		wal:  w,
 	}, nil
 }
 
 // Put は key に value を保存する。
 func (db *DB) Put(key, value []byte) error {
-	// string(key) の変換でキーはコピーされる。値は Clone でコピーする。
-	db.mem.Put(bytes.Clone(key), bytes.Clone(value))
+	// memtable はスライスをそのまま保持するので、ここでキーも値もコピーする
+	k, v := bytes.Clone(key), bytes.Clone(value)
+
+	// 先に WAL に書く（書けなければ memtable には反映しない）
+	if err := db.wal.Append(base.Entry{Key: k, Value: v, Kind: base.KindPut}); err != nil {
+		return err
+	}
+
+	// その後memtableに反映する
+	db.mem.Put(k, v)
 	return nil
 }
 
@@ -55,7 +77,11 @@ func (db *DB) Get(key []byte) ([]byte, error) {
 
 // Delete は key を削除する。
 func (db *DB) Delete(key []byte) error {
-	db.mem.Delete(bytes.Clone(key))
+	k := bytes.Clone(key)
+	if err := db.wal.Append(base.Entry{Key: k, Kind: base.KindDelete}); err != nil {
+		return err
+	}
+	db.mem.Delete(k)
 	return nil
 }
 
@@ -74,5 +100,5 @@ func (db *DB) Scan(start, end []byte) ([]KV, error) {
 
 // Close は DB を閉じる。Day 1 は何もしない。
 func (db *DB) Close() error {
-	return nil
+	return db.wal.Close()
 }
