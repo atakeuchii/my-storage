@@ -64,5 +64,5 @@
     (with-open [raf (RandomAccessFile. f "rw")]
       (.setLength raf 0))
     (let [fos (FileOutputStream. f true)
-          bos (BufferedOutputStream. fos 6556)]
+          bos (BufferedOutputStream. fos 65536)]
       (assoc wal :out fos :buf bos :pending (atom 0)))))

@@ -7,6 +7,7 @@ const defaultFlushThreshold = 4 << 20
 // 小文字始まりなので、パッケージの外からは見えない。
 type options struct {
 	flushThreshold int
+	syncEvery      int
 }
 
 // Option は「options を書き換える関数」の型。
@@ -20,7 +21,18 @@ func WithFlushThreshold(n int) Option {
 	}
 }
 
+// WithSyncEvery は、WAL を fsync する間隔を設定する Option を返す。
+// 1: 毎回 / N: N 件ごと / 0: fsync しない（Close のときだけ）。
+func WithSyncEvery(n int) Option {
+	return func(o *options) {
+		o.syncEvery = n
+	}
+}
+
 // defaultOptions は、既定値が入った options を返す。
 func defaultOptions() options {
-	return options{flushThreshold: defaultFlushThreshold}
+	return options{
+		flushThreshold: defaultFlushThreshold,
+		syncEvery:      1,
+	}
 }
