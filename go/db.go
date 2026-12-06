@@ -20,12 +20,20 @@ type KV struct {
 	Value []byte
 }
 
+// RecoveryInfo は、Open のときに WAL から復元した結果。
+type RecoveryInfo struct {
+	Records      int   // 復元したレコードの件数
+	DroppedBytes int64 // 壊れていたので切り詰めた末尾のバイト数
+	Reason       error // 切り詰めた理由（nil なら切り詰めていない）
+}
+
 // DB はストレージエンジン本体。
 type DB struct {
-	dir  string
-	opts options
-	mem  *memtable.Memtable
-	wal  *wal.Writer
+	dir      string
+	opts     options
+	mem      *memtable.Memtable
+	wal      *wal.Writer
+	recovery RecoveryInfo
 }
 
 // Open は dir を保存先とする DB を開く。
@@ -49,6 +57,11 @@ func Open(dir string, opts ...Option) (*DB, error) {
 		mem:  memtable.New(),
 		wal:  w,
 	}, nil
+}
+
+// Recovery は、Open のときに WAL から復元した結果を返す。（Day 4-B で実装）
+func (db *DB) Recovery() RecoveryInfo {
+	return db.recovery
 }
 
 // Put は key に value を保存する。
