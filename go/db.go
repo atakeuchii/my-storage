@@ -46,7 +46,30 @@ func Open(dir string, opts ...Option) (*DB, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	w, err := wal.Create(filepath.Join(dir, "wal.log"), o.syncEvery)
+	walPath := filepath.Join(dir, "wal.log")
+
+	// リプレイ：WALを先頭から読み、memtableを復元する
+	mem := memtable.New()
+	res, err := wal.Replay(walPath, func(e base.Entry) {
+		if e.Kind == base.KindPut {
+			mem.Put(e.Key, e.Value)
+		} else {
+			mem.Delete(e.Key)
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// 壊れた末尾があれば切り詰める
+	if res.DroppedBytes > 0 {
+		if err := wal.Truncate(walPath, res.GoodBytes); err != nil {
+			return nil, err
+		}
+	}
+
+	// 追記用に開く
+	w, err := wal.Create(walPath, o.syncEvery)
 	if err != nil {
 		return nil, err
 	}
@@ -54,12 +77,17 @@ func Open(dir string, opts ...Option) (*DB, error) {
 	return &DB{
 		dir:  dir,
 		opts: o,
-		mem:  memtable.New(),
+		mem:  mem,
 		wal:  w,
+		recovery: RecoveryInfo{
+			Records:      res.Records,
+			DroppedBytes: res.DroppedBytes,
+			Reason:       res.StopErr,
+		},
 	}, nil
 }
 
-// Recovery は、Open のときに WAL から復元した結果を返す。（Day 4-B で実装）
+// Recovery は、Open のときに WAL から復元した結果を返す。
 func (db *DB) Recovery() RecoveryInfo {
 	return db.recovery
 }
