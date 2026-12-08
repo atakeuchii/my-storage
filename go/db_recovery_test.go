@@ -77,7 +77,7 @@ func TestReopenAfterTornWrite(t *testing.T) {
 	}
 
 	// 書いている途中で落ちたことにする：末尾に書きかけのゴミを足す
-	walPath := filepath.Join(dir, "wal.log")
+	walPath := filepath.Join(dir, walFileName(1))
 	f, err := os.OpenFile(walPath, os.O_WRONLY|os.O_APPEND, 0)
 	if err != nil {
 		t.Fatal(err)

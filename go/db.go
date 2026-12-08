@@ -3,16 +3,24 @@ package storage
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/atakeuchii/my-storage/go/internal/base"
 	"github.com/atakeuchii/my-storage/go/internal/memtable"
 	"github.com/atakeuchii/my-storage/go/internal/wal"
 )
 
-// ErrNotFound は、キーが存在しないときに Get が返すエラー。
-var ErrNotFound = errors.New("storage: not found")
+var (
+	// ErrNotFound は、キーが存在しないときに Get が返すエラー。
+	ErrNotFound = errors.New("storage: not found")
+	// ErrCorruptWAL は、最新でない WAL が壊れていて起動できないことを表す。
+	ErrCorruptWAL = errors.New("storage: corrupt WAL")
+	// ErrInvalidOption は、Open に渡した設定値が不正なことを表す。
+	ErrInvalidOption = errors.New("storage: invalid option")
+)
 
 // KV は Scan が返す1件分のキーと値。
 type KV struct {
@@ -27,13 +35,39 @@ type RecoveryInfo struct {
 	Reason       error // 切り詰めた理由（nil なら切り詰めていない）
 }
 
+// immutable は、書き込みを終えた memtable と、その中身を記録した WAL の番号の組。
+type immutable struct {
+	mem    *memtable.Memtable
+	walNum uint64
+}
+
 // DB はストレージエンジン本体。
 type DB struct {
-	dir      string
-	opts     options
-	mem      *memtable.Memtable
-	wal      *wal.Writer
+	dir  string
+	opts options
+
+	mu       sync.RWMutex       // 以下のフィールドを守る
+	mem      *memtable.Memtable // いま書き込み中の memtable
+	wal      *wal.Writer        // mem の中身を記録している WAL
+	walNum   uint64             // wal のファイル番号
+	imm      []immutable        // immutables。imm[0] が一番新しい
 	recovery RecoveryInfo
+}
+
+// walFileName は番号から WAL のファイル名を作る（例：wal-000001.log）。
+func walFileName(num uint64) string {
+	return fmt.Sprintf("wal-%06d.log", num)
+}
+
+// listWALs は dir にある WAL の番号を、古い順（番号の小さい順）に返す。
+func listWALs(dir string) ([]uint64, error) {
+	return nil, nil
+}
+
+// switchMemtableLocked は、いまの memtable を immutables の先頭に移し、新しい memtable と WAL に切り替える。
+// db.mu を持った状態で呼ぶ。
+func (db *DB) switchMemtableLocked() error {
+	return nil
 }
 
 // Open は dir を保存先とする DB を開く。
@@ -46,7 +80,7 @@ func Open(dir string, opts ...Option) (*DB, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	walPath := filepath.Join(dir, "wal.log")
+	walPath := filepath.Join(dir, walFileName(1))
 
 	// リプレイ：WALを先頭から読み、memtableを復元する
 	mem := memtable.New()
