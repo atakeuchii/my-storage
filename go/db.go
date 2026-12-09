@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"github.com/atakeuchii/my-storage/go/internal/base"
@@ -61,68 +63,134 @@ func walFileName(num uint64) string {
 
 // listWALs は dir にある WAL の番号を、古い順（番号の小さい順）に返す。
 func listWALs(dir string) ([]uint64, error) {
-	return nil, nil
+	paths, err := filepath.Glob(filepath.Join(dir, "wal-*.log"))
+	if err != nil {
+		return nil, err
+	}
+	var nums []uint64
+	for _, p := range paths {
+		var num uint64
+		if _, err := fmt.Sscanf(filepath.Base(p), "wal-%06d.log", &num); err == nil {
+			nums = append(nums, num)
+		}
+	}
+	slices.Sort(nums)
+	return nums, nil
+}
+
+// maybeSwitchLocked は、memtable が上限を超えていれば切り替える。db.mu を持った状態で呼ぶ。
+func (db *DB) maybeSwitchLocked() error {
+	if db.mem.ApproxSize() < db.opts.flushThreshold {
+		return nil
+	}
+	return db.switchMemtableLocked()
 }
 
 // switchMemtableLocked は、いまの memtable を immutables の先頭に移し、新しい memtable と WAL に切り替える。
 // db.mu を持った状態で呼ぶ。
 func (db *DB) switchMemtableLocked() error {
+	// 新しいWALを先に作る
+	next := db.walNum + 1
+	w, err := wal.Create(filepath.Join(db.dir, walFileName(next)), db.opts.syncEvery)
+	if err != nil {
+		return err
+	}
+	// 古いWALを閉じる
+	if err := db.wal.Close(); err != nil {
+		w.Close()
+		return err
+	}
+	// 古いmemtableをimmutableの先頭へ、新しいmemtableとWALに差し替える
+	db.imm = append([]immutable{{mem: db.mem, walNum: db.walNum}}, db.imm...)
+	db.mem, db.wal, db.walNum = memtable.New(), w, next
 	return nil
 }
 
-// Open は dir を保存先とする DB を開く。
-func Open(dir string, opts ...Option) (*DB, error) {
-	o := defaultOptions()
-	for _, opt := range opts {
-		opt(&o)
-	}
-
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
-	}
-	walPath := filepath.Join(dir, walFileName(1))
-
-	// リプレイ：WALを先頭から読み、memtableを復元する
+// replayInto は WAL を読み、新しい memtable に復元して返す。
+func replayInto(path string) (*memtable.Memtable, wal.ReplayResult, error) {
 	mem := memtable.New()
-	res, err := wal.Replay(walPath, func(e base.Entry) {
+	res, err := wal.Replay(path, func(e base.Entry) {
 		if e.Kind == base.KindPut {
 			mem.Put(e.Key, e.Value)
 		} else {
 			mem.Delete(e.Key)
 		}
 	})
+	return mem, res, err
+}
+
+// Open は dir を保存先とする DB を開く。dir が無ければ作る。
+// 既に WAL があれば、WAL 1本ごとに memtable を復元する（最新の WAL → 書き込み中の memtable、それ以外 → immutables）。
+func Open(dir string, opts ...Option) (*DB, error) {
+	o := defaultOptions()
+	for _, opt := range opts {
+		opt(&o)
+	}
+
+	if o.flushThreshold <= 0 {
+		return nil, fmt.Errorf("%w: flushThreshold must be positive, got %d", ErrInvalidOption, o.flushThreshold)
+	}
+
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	nums, err := listWALs(dir)
 	if err != nil {
 		return nil, err
 	}
 
-	// 壊れた末尾があれば切り詰める
+	db := &DB{dir: dir, opts: o}
+
+	// WAL が1本も無ければ、最初の WAL を作って終わり
+	if len(nums) == 0 {
+		w, err := wal.Create(filepath.Join(dir, walFileName(1)), o.syncEvery)
+		if err != nil {
+			return nil, err
+		}
+		db.mem, db.wal, db.walNum = memtable.New(), w, 1
+		return db, nil
+	}
+
+	// 古い WAL → immutables。壊れていたら起動しない
+	for _, num := range nums[:len(nums)-1] {
+		mem, res, err := replayInto(filepath.Join(dir, walFileName(num)))
+		if err != nil {
+			return nil, err
+		}
+		if res.StopErr != nil {
+			return nil, fmt.Errorf("%w: %s: %v", ErrCorruptWAL, walFileName(num), res.StopErr)
+		}
+		db.imm = append([]immutable{{mem: mem, walNum: num}}, db.imm...)
+		db.recovery.Records += res.Records
+	}
+
+	// 最新の WAL → 書き込み中の memtable。壊れた末尾は切り詰める
+	last := nums[len(nums)-1]
+	lastPath := filepath.Join(dir, walFileName(last))
+	mem, res, err := replayInto(lastPath)
+	if err != nil {
+		return nil, err
+	}
 	if res.DroppedBytes > 0 {
-		if err := wal.Truncate(walPath, res.GoodBytes); err != nil {
+		if err := wal.Truncate(lastPath, res.GoodBytes); err != nil {
 			return nil, err
 		}
 	}
-
-	// 追記用に開く
-	w, err := wal.Create(walPath, o.syncEvery)
+	w, err := wal.Create(lastPath, o.syncEvery)
 	if err != nil {
 		return nil, err
 	}
-
-	return &DB{
-		dir:  dir,
-		opts: o,
-		mem:  mem,
-		wal:  w,
-		recovery: RecoveryInfo{
-			Records:      res.Records,
-			DroppedBytes: res.DroppedBytes,
-			Reason:       res.StopErr,
-		},
-	}, nil
+	db.mem, db.wal, db.walNum = mem, w, last
+	db.recovery.Records += res.Records
+	db.recovery.DroppedBytes = res.DroppedBytes
+	db.recovery.Reason = res.StopErr
+	return db, nil
 }
 
 // Recovery は、Open のときに WAL から復元した結果を返す。
 func (db *DB) Recovery() RecoveryInfo {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
 	return db.recovery
 }
 
@@ -131,6 +199,9 @@ func (db *DB) Put(key, value []byte) error {
 	// memtable はスライスをそのまま保持するので、ここでキーも値もコピーする
 	k, v := bytes.Clone(key), bytes.Clone(value)
 
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
 	// 先に WAL に書く（書けなければ memtable には反映しない）
 	if err := db.wal.Append(base.Entry{Key: k, Value: v, Kind: base.KindPut}); err != nil {
 		return err
@@ -138,33 +209,66 @@ func (db *DB) Put(key, value []byte) error {
 
 	// その後memtableに反映する
 	db.mem.Put(k, v)
-	return nil
+	return db.maybeSwitchLocked()
 }
 
 // Get は key の値を返す。無ければ ErrNotFound を返す。
 func (db *DB) Get(key []byte) ([]byte, error) {
-	e, ok := db.mem.Get(key)
-	if !ok || e.Kind == base.KindDelete {
-		return nil, ErrNotFound
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+
+	layers := make([]*memtable.Memtable, 0, 1+len(db.imm))
+	layers = append(layers, db.mem)
+	for _, im := range db.imm {
+		layers = append(layers, im.mem)
 	}
-	return bytes.Clone(e.Value), nil
+	for _, m := range layers {
+		e, ok := m.Get(key)
+		if !ok {
+			continue
+		}
+		if e.Kind == base.KindDelete {
+			return nil, ErrNotFound
+		}
+		return bytes.Clone(e.Value), nil
+	}
+	return nil, ErrNotFound
 }
 
 // Delete は key を削除する。
 func (db *DB) Delete(key []byte) error {
 	k := bytes.Clone(key)
+
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
 	if err := db.wal.Append(base.Entry{Key: k, Kind: base.KindDelete}); err != nil {
 		return err
 	}
 	db.mem.Delete(k)
-	return nil
+	return db.maybeSwitchLocked()
 }
 
 // Scan は [start, end) の範囲のキーと値をキー順に返す。
 // start / end が nil なら、その側は端まで。
 func (db *DB) Scan(start, end []byte) ([]KV, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+
+	latest := make(map[string]base.Entry)
+	apply := func(m *memtable.Memtable) {
+		for _, e := range m.Scan(start, end) {
+			latest[string(e.Key)] = e
+		}
+	}
+	for i := len(db.imm) - 1; i >= 0; i-- {
+		apply(db.imm[i].mem)
+	}
+	apply(db.mem)
+
 	var result []KV
-	for _, e := range db.mem.Scan(start, end) {
+	for _, k := range slices.Sorted(maps.Keys(latest)) {
+		e := latest[k]
 		if e.Kind == base.KindDelete {
 			continue
 		}
@@ -175,5 +279,7 @@ func (db *DB) Scan(start, end []byte) ([]KV, error) {
 
 // Close は DB を閉じる。Day 1 は何もしない。
 func (db *DB) Close() error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
 	return db.wal.Close()
 }
