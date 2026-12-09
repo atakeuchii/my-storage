@@ -26,7 +26,7 @@ func TestPutDeleteWriteWAL(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	buf, err := os.ReadFile(filepath.Join(dir, "wal.log"))
+	buf, err := os.ReadFile(filepath.Join(dir, walFileName(1)))
 	if err != nil {
 		t.Fatal(err)
 	}

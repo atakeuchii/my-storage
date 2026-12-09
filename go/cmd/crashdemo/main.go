@@ -1,7 +1,8 @@
 // crashdemo は、書き込み中にプロセスを強制終了しても、書いた分が復旧するかを試すためのプログラム。
 //
-//	crashdemo write <dir> <syncEvery>   キーを書き続ける（kill -9 で止める）
+//	crashdemo write <dir> <syncEvery> [flushThreshold]   キーを書き続ける（kill -9 で止める）
 //	crashdemo check <dir>               開き直して、復旧の結果と残っている件数を表示する
+
 package main
 
 import (
@@ -25,7 +26,14 @@ func main() {
 			fmt.Fprintln(os.Stderr, "syncEvery は整数で指定してください")
 			os.Exit(2)
 		}
-		err = write(os.Args[2], syncEvery)
+		flushThreshold := 4 << 20 // 既定値と同じ 4 MiB
+		if len(os.Args) >= 5 {
+			if flushThreshold, convErr = strconv.Atoi(os.Args[4]); convErr != nil {
+				fmt.Fprintln(os.Stderr, "flushThreshold は整数で指定してください")
+				os.Exit(2)
+			}
+		}
+		err = write(os.Args[2], syncEvery, flushThreshold)
 	case "check":
 		err = check(os.Args[2])
 	default:
@@ -37,8 +45,8 @@ func main() {
 	}
 }
 
-func write(dir string, syncEvery int) error {
-	db, err := storage.Open(dir, storage.WithSyncEvery(syncEvery))
+func write(dir string, syncEvery, flushThreshold int) error {
+	db, err := storage.Open(dir, storage.WithSyncEvery(syncEvery), storage.WithFlushThreshold(flushThreshold))
 	if err != nil {
 		return err
 	}
