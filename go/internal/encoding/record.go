@@ -29,14 +29,7 @@ const minPayload = 2
 // AppendRecord は e をレコードにして dst の末尾に追記したスライスを返す。
 func AppendRecord(dst []byte, e base.Entry) []byte {
 	// 中身を組み立てる
-	var payload []byte
-	payload = append(payload, byte(e.Kind))
-	payload = binary.AppendUvarint(payload, uint64(len(e.Key)))
-	payload = append(payload, e.Key...)
-	if e.Kind != base.KindDelete {
-		payload = binary.AppendUvarint(payload, uint64(len(e.Value)))
-		payload = append(payload, e.Value...)
-	}
+	payload := AppendEntry(nil, e)
 
 	// [len][中身] を作り、その CRC を計算する
 	var body []byte
@@ -74,32 +67,16 @@ func DecodeRecord(buf []byte) (e base.Entry, n int, err error) {
 		return base.Entry{}, 0, ErrCorrupt
 	}
 
-	// 解読
+	// 照合に通った中身を解読する。中身はちょうど1エントリでなければならない
 	p := buf[4+ln : end]
-	if len(p) < minPayload {
-		return base.Entry{}, 0, ErrCorrupt
+	e, n, err = DecodeEntry(p)
+	if err != nil {
+		return base.Entry{}, 0, err
 	}
-	kind := base.Kind(p[0])
-	if kind != base.KindDelete && kind != base.KindPut {
-		return base.Entry{}, 0, ErrCorrupt
+	if n != len(p) {
+		return base.Entry{}, 0, ErrCorrupt // 余分なバイトが残っている
 	}
-	p = p[1:]
-
-	key, p, ok := readBytes(p)
-	if !ok {
-		return base.Entry{}, 0, ErrCorrupt
-	}
-	var value []byte
-	if kind == base.KindPut {
-		value, p, ok = readBytes(p)
-		if !ok {
-			return base.Entry{}, 0, ErrCorrupt
-		}
-	}
-	if len(p) != 0 {
-		return base.Entry{}, 0, ErrCorrupt
-	}
-	return base.Entry{Key: key, Value: value, Kind: kind}, end, nil
+	return e, end, nil
 }
 
 // readBytes は p の先頭から [uvarint 長さ][バイト列] を読み、バイト列と残りを返す。

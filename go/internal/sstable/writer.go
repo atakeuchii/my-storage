@@ -1,9 +1,13 @@
 package sstable
 
 import (
+	"bytes"
+	"encoding/binary"
+	"hash/crc32"
 	"io"
 
 	"github.com/atakeuchii/my-storage/go/internal/base"
+	"github.com/atakeuchii/my-storage/go/internal/encoding"
 )
 
 // indexEntry はインデックスの1行：ブロックの最後のキーと、ブロックの位置・長さ。
@@ -34,8 +38,75 @@ func NewWriter(w io.Writer, blockSize int) *Writer {
 	return &Writer{w: w, blockSize: blockSize}
 }
 
-// Add はエントリを1件足す。キーは前回より大きくなければならない（tombstone も書く）。（Day 6-B で実装）
-func (w *Writer) Add(e base.Entry) error { return nil }
+// Add はエントリを1件足す。キーは前回より大きくなければならない（tombstone も書く）。
+func (w *Writer) Add(e base.Entry) error {
+	if w.entries > 0 && bytes.Compare(e.Key, w.lastKey) <= 0 {
+		return ErrOutOfOrder
+	}
+	w.block = encoding.AppendEntry(w.block, e)
+	w.lastKey = append(w.lastKey[:0], e.Key...)
+	w.entries++
 
-// Finish は残りのブロック・インデックス・フッターを書き出す。Finish の後に Add してはいけない。（Day 6-B で実装）
-func (w *Writer) Finish() error { return nil }
+	if len(w.block) >= w.blockSize {
+		return w.flushBlock()
+	}
+	return nil
+}
+
+// Finish は残りのブロック・インデックス・フッターを書き出す。Finish の後に Add してはいけない。
+func (w *Writer) Finish() error {
+	// 組み立て中のブロックを書き出す
+	if err := w.flushBlock(); err != nil {
+		return err
+	}
+
+	// インデックス
+	indexOffset := w.offset
+	var idx []byte
+	idx = binary.AppendUvarint(idx, uint64(len(w.index)))
+	for _, ie := range w.index {
+		idx = binary.AppendUvarint(idx, uint64(len(ie.lastKey)))
+		idx = append(idx, ie.lastKey...)
+		idx = binary.AppendUvarint(idx, ie.offset)
+		idx = binary.AppendUvarint(idx, ie.length)
+	}
+	idx = binary.LittleEndian.AppendUint32(idx, crc32.ChecksumIEEE(idx))
+	if _, err := w.w.Write(idx); err != nil {
+		return err
+	}
+	w.offset += uint64(len(idx))
+
+	// フッター
+	var f []byte
+	f = binary.LittleEndian.AppendUint64(f, indexOffset)
+	f = binary.LittleEndian.AppendUint64(f, uint64(len(idx)))
+	f = binary.LittleEndian.AppendUint64(f, 0) // bloomOffset
+	f = binary.LittleEndian.AppendUint64(f, 0) // bloomLength
+	f = binary.LittleEndian.AppendUint64(f, w.entries)
+	f = binary.LittleEndian.AppendUint32(f, Version)
+	f = append(f, Magic...)
+	if _, err := w.w.Write(f); err != nil {
+		return err
+	}
+	w.offset += uint64(len(f))
+	return nil
+}
+
+// flushBlock は組み立て中のブロックに CRC を付けて書き出し、インデックスに1行足す。
+func (w *Writer) flushBlock() error {
+	if len(w.block) == 0 {
+		return nil
+	}
+	w.block = binary.LittleEndian.AppendUint32(w.block, crc32.ChecksumIEEE(w.block))
+	if _, err := w.w.Write(w.block); err != nil {
+		return err
+	}
+	w.index = append(w.index, indexEntry{
+		lastKey: bytes.Clone(w.lastKey),
+		offset:  w.offset,
+		length:  uint64(len(w.block)),
+	})
+	w.offset += uint64(len(w.block))
+	w.block = w.block[:0]
+	return nil
+}
