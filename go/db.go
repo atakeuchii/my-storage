@@ -12,6 +12,7 @@ import (
 
 	"github.com/atakeuchii/my-storage/go/internal/base"
 	"github.com/atakeuchii/my-storage/go/internal/memtable"
+	"github.com/atakeuchii/my-storage/go/internal/sstable"
 	"github.com/atakeuchii/my-storage/go/internal/wal"
 )
 
@@ -43,6 +44,12 @@ type immutable struct {
 	walNum uint64
 }
 
+// table は、開いている SSTable と、そのファイル番号の組。
+type table struct {
+	r   *sstable.Reader
+	num uint64
+}
+
 // DB はストレージエンジン本体。
 type DB struct {
 	dir  string
@@ -53,7 +60,13 @@ type DB struct {
 	wal      *wal.Writer        // mem の中身を記録している WAL
 	walNum   uint64             // wal のファイル番号
 	imm      []immutable        // immutables。imm[0] が一番新しい
+	tables   []table            // SSTable。tables[0] が一番新しい
 	recovery RecoveryInfo
+}
+
+// sstFileName は番号から SSTable のファイル名を作る（例：sst-000001.sst）。
+func sstFileName(num uint64) string {
+	return fmt.Sprintf("sst-%06d.sst", num)
 }
 
 // walFileName は番号から WAL のファイル名を作る（例：wal-000001.log）。
