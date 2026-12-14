@@ -12,6 +12,7 @@ import (
 
 	"github.com/atakeuchii/my-storage/go/internal/base"
 	"github.com/atakeuchii/my-storage/go/internal/memtable"
+	"github.com/atakeuchii/my-storage/go/internal/sstable"
 	"github.com/atakeuchii/my-storage/go/internal/wal"
 )
 
@@ -43,6 +44,12 @@ type immutable struct {
 	walNum uint64
 }
 
+// table は、開いている SSTable と、そのファイル番号の組。
+type table struct {
+	r   *sstable.Reader
+	num uint64
+}
+
 // DB はストレージエンジン本体。
 type DB struct {
 	dir  string
@@ -53,7 +60,13 @@ type DB struct {
 	wal      *wal.Writer        // mem の中身を記録している WAL
 	walNum   uint64             // wal のファイル番号
 	imm      []immutable        // immutables。imm[0] が一番新しい
+	tables   []table            // SSTable。tables[0] が一番新しい
 	recovery RecoveryInfo
+}
+
+// sstFileName は番号から SSTable のファイル名を作る（例：sst-000001.sst）。
+func sstFileName(num uint64) string {
+	return fmt.Sprintf("sst-%06d.sst", num)
 }
 
 // walFileName は番号から WAL のファイル名を作る（例：wal-000001.log）。
@@ -61,16 +74,26 @@ func walFileName(num uint64) string {
 	return fmt.Sprintf("wal-%06d.log", num)
 }
 
+// listSSTables は dir にある SSTable の番号を、古い順（番号の小さい順）に返す。
+func listSSTables(dir string) ([]uint64, error) {
+	return listNumbered(dir, "sst-*.sst", "sst-%06d.sst")
+}
+
 // listWALs は dir にある WAL の番号を、古い順（番号の小さい順）に返す。
 func listWALs(dir string) ([]uint64, error) {
-	paths, err := filepath.Glob(filepath.Join(dir, "wal-*.log"))
+	return listNumbered(dir, "wal-*.log", "wal-%06d.log")
+}
+
+// listNumbered は、pattern に合うファイル名から format で番号を読み取り、小さい順に返す。
+func listNumbered(dir, pattern, format string) ([]uint64, error) {
+	paths, err := filepath.Glob(filepath.Join(dir, pattern))
 	if err != nil {
 		return nil, err
 	}
 	var nums []uint64
 	for _, p := range paths {
 		var num uint64
-		if _, err := fmt.Sscanf(filepath.Base(p), "wal-%06d.log", &num); err == nil {
+		if _, err := fmt.Sscanf(filepath.Base(p), format, &num); err == nil {
 			nums = append(nums, num)
 		}
 	}
@@ -103,7 +126,43 @@ func (db *DB) switchMemtableLocked() error {
 	// 古いmemtableをimmutableの先頭へ、新しいmemtableとWALに差し替える
 	db.imm = append([]immutable{{mem: db.mem, walNum: db.walNum}}, db.imm...)
 	db.mem, db.wal, db.walNum = memtable.New(), w, next
+	return db.flushLocked()
+}
+
+// flushLocked は、immutables を古い順にすべて SSTable に書き出す。db.mu を持った状態で呼ぶ。
+func (db *DB) flushLocked() error {
+	for len(db.imm) > 0 {
+		if err := db.flushOldestLocked(); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// flushOldestLocked は、一番古い immutable を SSTable に書き出し、読める層に加えてから、
+// immutable をメモリから外して、対応する WAL を消す。db.mu を持った状態で呼ぶ。
+func (db *DB) flushOldestLocked() error {
+	oldest := db.imm[len(db.imm)-1]
+	path := filepath.Join(db.dir, sstFileName(oldest.walNum))
+
+	// キー順に書き出し、fsyncしてrename
+	if err := sstable.WriteFile(path, sstable.DefaultBlockSize, oldest.mem.Scan(nil, nil)); err != nil {
+		return err
+	}
+
+	// 開いて、読める層の先頭(一番新しいSSTable)に加える
+	r, err := sstable.Open(path)
+	if err != nil {
+		return err
+	}
+	db.tables = append([]table{{r: r, num: oldest.walNum}}, db.tables...)
+
+	// immutableを外し、WALを消す
+	db.imm = db.imm[:len(db.imm)-1]
+	if err := os.Remove(filepath.Join(db.dir, walFileName(oldest.walNum))); err != nil {
+		return err
+	}
+	return sstable.SyncDir(db.dir)
 }
 
 // replayInto は WAL を読み、新しい memtable に復元して返す。
@@ -134,20 +193,34 @@ func Open(dir string, opts ...Option) (*DB, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	nums, err := listWALs(dir)
+
+	// 書きかけの.tmpを消し、残っているSSTableを開く
+	db := &DB{dir: dir, opts: o}
+	if err := db.openTables(); err != nil {
+		return nil, err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			db.closeTables()
+		}
+	}()
+
+	// flush 済みの WAL を消し、残りの WAL の番号を得る
+	nums, err := db.liveWALs()
 	if err != nil {
 		return nil, err
 	}
 
-	db := &DB{dir: dir, opts: o}
-
-	// WAL が1本も無ければ、最初の WAL を作って終わり
+	// WAL が1本も無ければ、新しい WAL を作って終わり
 	if len(nums) == 0 {
-		w, err := wal.Create(filepath.Join(dir, walFileName(1)), o.syncEvery)
+		num := db.nextFileNum()
+		w, err := wal.Create(filepath.Join(dir, walFileName(num)), o.syncEvery)
 		if err != nil {
 			return nil, err
 		}
-		db.mem, db.wal, db.walNum = memtable.New(), w, 1
+		db.mem, db.wal, db.walNum = memtable.New(), w, num
+		ok = true
 		return db, nil
 	}
 
@@ -184,7 +257,82 @@ func Open(dir string, opts ...Option) (*DB, error) {
 	db.recovery.Records += res.Records
 	db.recovery.DroppedBytes = res.DroppedBytes
 	db.recovery.Reason = res.StopErr
+
+	// 復元した immutables は、ここでまとめて flush する
+	if err := db.flushLocked(); err != nil {
+		db.wal.Close()
+		return nil, err
+	}
+	ok = true
 	return db, nil
+}
+
+// openTables は、書きかけの一時ファイルを消し、残っている SSTable を新しい順に開く。
+func (db *DB) openTables() error {
+	tmps, err := filepath.Glob(filepath.Join(db.dir, "*"+sstable.TempSuffix))
+	if err != nil {
+		return nil
+	}
+	for _, p := range tmps {
+		if err := os.Remove(p); err != nil {
+			return err
+		}
+	}
+
+	nums, err := listSSTables(db.dir)
+	if err != nil {
+		return err
+	}
+	for _, num := range nums {
+		r, err := sstable.Open(filepath.Join(db.dir, sstFileName(num)))
+		if err != nil {
+			db.closeTables()
+			return err
+		}
+		db.tables = append([]table{{r: r, num: num}}, db.tables...)
+	}
+	return nil
+}
+
+// closeTables は開いている SSTable をすべて閉じる。
+func (db *DB) closeTables() {
+	for _, t := range db.tables {
+		t.r.Close()
+	}
+	db.tables = nil
+}
+
+// maxTableNum は、一番新しい SSTable の番号を返す（無ければ 0）。
+func (db *DB) maxTableNum() uint64 {
+	if len(db.tables) == 0 {
+		return 0
+	}
+	return db.tables[0].num
+}
+
+// nextFileNum は、新しく作る WAL の番号（既存の SSTable より大きい番号）を返す。
+func (db *DB) nextFileNum() uint64 {
+	return db.maxTableNum() + 1
+}
+
+// liveWALs は、まだ flush されていない WAL の番号を古い順に返す。
+// 一番新しい SSTable の番号以下の WAL は flush 済みなので、ここで消す（判断② 3）。
+func (db *DB) liveWALs() ([]uint64, error) {
+	nums, err := listWALs(db.dir)
+	if err != nil {
+		return nil, err
+	}
+	var live []uint64
+	for _, num := range nums {
+		if num <= db.maxTableNum() {
+			if err := os.Remove(filepath.Join(db.dir, walFileName(num))); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		live = append(live, num)
+	}
+	return live, nil
 }
 
 // Recovery は、Open のときに WAL から復元した結果を返す。
@@ -232,6 +380,21 @@ func (db *DB) Get(key []byte) ([]byte, error) {
 		}
 		return bytes.Clone(e.Value), nil
 	}
+
+	// memtable と immutables に無ければ、SSTable を新しい順に探す
+	for _, t := range db.tables {
+		e, ok, err := t.r.Get(key)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
+		if e.Kind == base.KindDelete {
+			return nil, ErrNotFound
+		}
+		return bytes.Clone(e.Value), nil
+	}
 	return nil, ErrNotFound
 }
 
@@ -256,6 +419,15 @@ func (db *DB) Scan(start, end []byte) ([]KV, error) {
 	defer db.mu.RUnlock()
 
 	latest := make(map[string]base.Entry)
+	for i := len(db.tables) - 1; i >= 0; i-- { // 一番古い SSTable から
+		entries, err := db.tables[i].r.Scan(start, end)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range entries {
+			latest[string(e.Key)] = e
+		}
+	}
 	apply := func(m *memtable.Memtable) {
 		for _, e := range m.Scan(start, end) {
 			latest[string(e.Key)] = e
@@ -277,9 +449,11 @@ func (db *DB) Scan(start, end []byte) ([]KV, error) {
 	return result, nil
 }
 
-// Close は DB を閉じる。Day 1 は何もしない。
+// Close は DB を閉じる。
 func (db *DB) Close() error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	return db.wal.Close()
+	err := db.wal.Close()
+	db.closeTables()
+	return err
 }

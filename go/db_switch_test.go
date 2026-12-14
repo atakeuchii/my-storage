@@ -40,15 +40,15 @@ func TestSwitchWhenThresholdExceeded(t *testing.T) {
 		}
 	}
 
-	// 30 件 ÷ 7 件ごと → 4 回切り替わり、immutable 4 個 + 書き込み中 1 個
-	if got := len(db.imm); got != 4 {
-		t.Errorf("immutables = %d, want 4", got)
+	// 30 件 ÷ 7 件ごと → 4 回切り替わり、そのたびに flush される
+	if got := len(db.imm); got != 0 {
+		t.Errorf("immutables = %d, want 0（切り替えた直後に flush される）", got)
 	}
-	if got := countWALs(t, dir); got != len(db.imm)+1 {
-		t.Errorf("WAL = %d 本, want immutables+1 = %d 本（memtable 1つ ⇔ WAL 1本）", got, len(db.imm)+1)
+	if got := len(db.tables); got != 4 {
+		t.Errorf("SSTable = %d 枚, want 4", got)
 	}
-	if size := db.mem.ApproxSize(); size >= 100 {
-		t.Errorf("書き込み中の memtable が上限を超えたまま: %d バイト", size)
+	if got := countWALs(t, dir); got != 1 {
+		t.Errorf("WAL = %d 本, want 1（flush 済みの WAL は消える）", got)
 	}
 
 	// どの層に入ったキーも読める
@@ -103,9 +103,9 @@ func TestNewestLayerWins(t *testing.T) {
 	}
 }
 
-// ---- 開き直すと、同じ構造に戻る（判断① b）----
+// ---- 開き直すと、SSTable と書き込み中の WAL から元に戻る ----
 
-func TestReopenRestoresImmutables(t *testing.T) {
+func TestReopenAfterFlush(t *testing.T) {
 	dir := t.TempDir()
 	db, err := Open(dir)
 	if err != nil {
@@ -120,55 +120,63 @@ func TestReopenRestoresImmutables(t *testing.T) {
 		}
 	}
 	db.Put([]byte("a"), []byte("1"))
-	switchNow()
+	switchNow() // sst-1 に a=1
 	db.Put([]byte("b"), []byte("2"))
-	switchNow()
-	db.Delete([]byte("a"))
+	switchNow()            // sst-2 に b=2
+	db.Delete([]byte("a")) // 書き込み中の memtable（WAL 3）に a=Delete
 
 	db = reopen(t, db, dir)
 
-	if got := len(db.imm); got != 2 {
-		t.Errorf("immutables = %d, want 2", got)
+	if got := len(db.tables); got != 2 {
+		t.Errorf("SSTable = %d 枚, want 2", got)
 	}
 	if _, ok := mustGet(t, db, "a"); ok {
-		t.Error("削除した a が復活した（WAL を古い順に復元できていない？）")
+		t.Error("削除した a が復活した（WAL の tombstone より SSTable を先に見ている？）")
 	}
 	if v, ok := mustGet(t, db, "b"); !ok || v != "2" {
 		t.Errorf("b = (%q, %v), want (\"2\", true)", v, ok)
 	}
-	if r := db.Recovery(); r.Records != 3 {
-		t.Errorf("Recovery.Records = %d, want 3", r.Records)
+	if r := db.Recovery(); r.Records != 1 {
+		t.Errorf("Recovery.Records = %d, want 1（リプレイするのは flush していない WAL だけ）", r.Records)
 	}
-
-	// 開き直した後の書き込みは、最新の WAL（3本目）に続けて書かれる
-	db.Put([]byte("c"), []byte("3"))
-	db = reopen(t, db, dir)
-	if v, ok := mustGet(t, db, "c"); !ok || v != "3" {
-		t.Errorf("c = (%q, %v), want (\"3\", true)", v, ok)
-	}
-	if got := countWALs(t, dir); got != 3 {
-		t.Errorf("WAL = %d 本, want 3（開き直しただけで増えない）", got)
+	if got := countWALs(t, dir); got != 1 {
+		t.Errorf("WAL = %d 本, want 1", got)
 	}
 }
 
-// ---- 古い WAL が壊れていたら起動しない（判断② a）----
+// ---- flush していない WAL が複数残っていたら（Day 5 の作りで落ちた場合）----
 
-func TestReopenCorruptOldWAL(t *testing.T) {
+func TestOpenFlushesRestoredImmutables(t *testing.T) {
 	dir := t.TempDir()
+	writeRawWAL(t, dir, 1, "a", "1")
+	writeRawWAL(t, dir, 2, "b", "2")
+
 	db, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	db.Put([]byte("a"), []byte("1"))
-	db.mu.Lock()
-	if err := db.switchMemtableLocked(); err != nil {
-		t.Fatal(err)
+	t.Cleanup(func() { db.Close() })
+
+	// 古い WAL（1）は immutable に復元され、Open の最後に flush される
+	if got := len(db.tables); got != 1 || db.tables[0].num != 1 {
+		t.Fatalf("SSTable = %d 枚（want 1 枚、番号 1）", got)
 	}
-	db.mu.Unlock()
-	db.Put([]byte("b"), []byte("2"))
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
+	if got := countWALs(t, dir); got != 1 {
+		t.Errorf("WAL = %d 本, want 1（最新の WAL 2 だけが残る）", got)
 	}
+	for k, want := range map[string]string{"a": "1", "b": "2"} {
+		if v, ok := mustGet(t, db, k); !ok || v != want {
+			t.Errorf("%s = (%q, %v), want (%q, true)", k, v, ok, want)
+		}
+	}
+}
+
+// ---- 古い WAL が壊れていたら起動しない（Day 5 判断② a）----
+
+func TestReopenCorruptOldWAL(t *testing.T) {
+	dir := t.TempDir()
+	writeRawWAL(t, dir, 1, "a", "1")
+	writeRawWAL(t, dir, 2, "b", "2")
 
 	// 1本目（古い方）の最後のバイトを化けさせる
 	path := filepath.Join(dir, walFileName(1))
@@ -181,7 +189,7 @@ func TestReopenCorruptOldWAL(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	db, err = Open(dir)
+	db, err := Open(dir)
 	if !errors.Is(err, ErrCorruptWAL) {
 		if db != nil {
 			db.Close()
@@ -260,8 +268,8 @@ func TestRandomAgainstModelWithSwitches(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("seed=%d: Scan が一致しない（db=%d 件, model=%d 件）", seed, len(got), len(want))
 	}
-	if len(db.imm) == 0 {
-		t.Fatal("一度も切り替わっていない（テストの前提が崩れている）")
+	if len(db.tables) == 0 {
+		t.Fatal("一度も flush されていない（テストの前提が崩れている）")
 	}
 	db.Close()
 }
