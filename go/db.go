@@ -31,6 +31,26 @@ type KV struct {
 	Value []byte
 }
 
+// Stats は、DB 全体の読み込みの統計（いま開いている SSTable の合計）。
+type Stats struct {
+	Tables     int   // SSTable の枚数
+	BlockReads int64 // SSTable のブロックをディスクから読んだ回数
+	BloomSkips int64 // Bloom filter で「絶対に無い」と分かり、読まずに済んだ回数
+}
+
+// Stats は、いまの統計を返す。
+func (db *DB) Stats() Stats {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	s := Stats{Tables: len(db.tables)}
+	for _, t := range db.tables {
+		ts := t.r.Stats()
+		s.BlockReads += ts.BlockReads
+		s.BloomSkips += ts.BloomSkips
+	}
+	return s
+}
+
 // RecoveryInfo は、Open のときに WAL から復元した結果。
 type RecoveryInfo struct {
 	Records      int   // 復元したレコードの件数

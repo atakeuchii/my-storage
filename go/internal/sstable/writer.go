@@ -7,6 +7,7 @@ import (
 	"io"
 
 	"github.com/atakeuchii/my-storage/go/internal/base"
+	"github.com/atakeuchii/my-storage/go/internal/bloom"
 	"github.com/atakeuchii/my-storage/go/internal/encoding"
 )
 
@@ -28,6 +29,7 @@ type Writer struct {
 	lastKey []byte       // 最後に Add したキー
 	index   []indexEntry // 書き終えたブロックの一覧
 	entries uint64       // Add した件数
+	hashes  []uint64     // Add したキーのハッシュ（Finish で Bloom filter を作るため）
 }
 
 // NewWriter は w に書き出す Writer を返す。blockSize が 0 以下なら DefaultBlockSize を使う。
@@ -46,6 +48,7 @@ func (w *Writer) Add(e base.Entry) error {
 	w.block = encoding.AppendEntry(w.block, e)
 	w.lastKey = append(w.lastKey[:0], e.Key...)
 	w.entries++
+	w.hashes = append(w.hashes, bloom.Hash(e.Key))
 
 	if len(w.block) >= w.blockSize {
 		return w.flushBlock()
@@ -59,6 +62,14 @@ func (w *Writer) Finish() error {
 	if err := w.flushBlock(); err != nil {
 		return err
 	}
+
+	// Bloom filter（件数が確定したので、溜めたハッシュから作る）
+	bloomOffset := w.offset
+	bf := bloom.Build(w.hashes, bloom.BitsPerKey).AppendTo(nil)
+	if _, err := w.w.Write(bf); err != nil {
+		return err
+	}
+	w.offset += uint64(len(bf))
 
 	// インデックス
 	indexOffset := w.offset
@@ -80,8 +91,8 @@ func (w *Writer) Finish() error {
 	var f []byte
 	f = binary.LittleEndian.AppendUint64(f, indexOffset)
 	f = binary.LittleEndian.AppendUint64(f, uint64(len(idx)))
-	f = binary.LittleEndian.AppendUint64(f, 0) // bloomOffset
-	f = binary.LittleEndian.AppendUint64(f, 0) // bloomLength
+	f = binary.LittleEndian.AppendUint64(f, bloomOffset)
+	f = binary.LittleEndian.AppendUint64(f, uint64(len(bf)))
 	f = binary.LittleEndian.AppendUint64(f, w.entries)
 	f = binary.LittleEndian.AppendUint32(f, Version)
 	f = append(f, Magic...)

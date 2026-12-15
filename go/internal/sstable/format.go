@@ -2,9 +2,10 @@
 //
 // ファイルの形式（整数は uvarint、固定長の欄と crc32 はリトルエンディアン）：
 //
-//	[ブロック 0][ブロック 1]…[ブロック n-1][インデックス][フッター 52B]
+//	[ブロック 0][ブロック 1]…[ブロック n-1][Bloom filter][インデックス][フッター 52B]
 //
 //	ブロック     = エントリ…（encoding.AppendEntry の形式を並べたもの）[crc32 4B]
+//	Bloom filter = bloom.Filter.AppendTo の形式（全キーを登録。tombstone も含む）
 //	インデックス = [ブロック数][lastKeyLen][lastKey][offset][length]…[crc32 4B]
 //	               offset / length は、そのブロックの位置と長さ（末尾の crc32 を含む）
 //	フッター     = [indexOffset 8B][indexLength 8B][bloomOffset 8B][bloomLength 8B]
