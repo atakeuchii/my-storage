@@ -120,8 +120,8 @@ func TestWriterBytes(t *testing.T) {
 	want := strings.Join([]string{
 		// ブロック 0: a=1 / b=Delete / crc32
 		"01 01 61 01 31  00 01 62  fd 8f 07 03",
-		// Bloom filter: k=7 / ワード数=1 / ワード（a と b の 14 ビットが 1）/ crc32
-		"07 00 00 00  01 00 00 00  00 13 30 01 32 20 03 30  a4 42 50 8a",
+		// Bloom filter: k=7 / ワード数=1 / ワード（a と b で 10 ビットが 1）/ crc32
+		"07 00 00 00  01 00 00 00  01 30 00 06 60 00 0c 80  0c 94 45 1b",
 		// インデックス: ブロック数=1 / lastKey="b" / offset=0 / length=12 / crc32
 		"01  01 62  00  0c  ad ea 1b 01",
 		// フッター: indexOffset=32 / indexLength=9 / bloomOffset=12 / bloomLength=20 / entryCount=2 / version=1 / "GOSSTBL1"

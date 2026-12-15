@@ -73,6 +73,8 @@ func newReader(f *os.File) (*Reader, error) {
 	le := binary.LittleEndian
 	indexOffset := le.Uint64(fb[0:])
 	indexLength := le.Uint64(fb[8:])
+	bloomOffset := le.Uint64(fb[16:])
+	bloomLength := le.Uint64(fb[24:])
 	entryCount := le.Uint64(fb[32:])
 	if string(fb[44:]) != Magic {
 		return nil, fmt.Errorf("%w: bad magic", ErrCorrupt)
@@ -97,7 +99,21 @@ func newReader(f *os.File) (*Reader, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Reader{f: f, index: index, entryCount: entryCount}, nil
+	// Bloom filter（長さ 0 なら Day 7 までの形式なので、無いものとして扱う）
+	var filter *bloom.Filter
+	if bloomLength > 0 {
+		if bloomOffset+bloomLength > indexOffset {
+			return nil, fmt.Errorf("%w: bloom out of range", ErrCorrupt)
+		}
+		bb := make([]byte, bloomLength)
+		if _, err := f.ReadAt(bb, int64(bloomOffset)); err != nil {
+			return nil, err
+		}
+		if filter, err = bloom.Decode(bb); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrCorrupt, err)
+		}
+	}
+	return &Reader{f: f, index: index, filter: filter, entryCount: entryCount}, nil
 }
 
 // checkCRC は「中身 + 末尾の crc32 4B」を照合し、中身だけを返す。
@@ -149,6 +165,7 @@ func decodeIndex(body []byte, indexOffset uint64) ([]indexEntry, error) {
 
 // readBlock は i 番目のブロックを読み、CRC を照合して、エントリを並べた部分を返す。
 func (r *Reader) readBlock(i int) ([]byte, error) {
+	r.blockReads.Add(1)
 	ie := r.index[i]
 	b := make([]byte, ie.length)
 	if _, err := r.f.ReadAt(b, int64(ie.offset)); err != nil {
@@ -172,6 +189,12 @@ func (r *Reader) findBlock(key []byte) int {
 // Get は key のエントリを返す。この SSTable に無ければ ok=false。
 // tombstone が見つかった場合は ok=true で Kind が KindDelete。
 func (r *Reader) Get(key []byte) (e base.Entry, ok bool, err error) {
+	// Bloom filter が「絶対に無い」と言えば、ブロックを読まずに終わる
+	if r.filter != nil && !r.filter.MayContain(bloom.Hash(key)) {
+		r.bloomSkips.Add(1)
+		return base.Entry{}, false, nil
+	}
+
 	// インデックスから、key が入り得るブロックを1つ選ぶ
 	i := r.findBlock(key)
 	if i == len(r.index) {
