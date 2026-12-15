@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/atakeuchii/my-storage/go/internal/base"
+	"github.com/atakeuchii/my-storage/go/internal/bloom"
 	"github.com/atakeuchii/my-storage/go/internal/encoding"
 )
 
@@ -119,11 +120,13 @@ func TestWriterBytes(t *testing.T) {
 	want := strings.Join([]string{
 		// ブロック 0: a=1 / b=Delete / crc32
 		"01 01 61 01 31  00 01 62  fd 8f 07 03",
+		// Bloom filter: k=7 / ワード数=1 / ワード（a と b の 14 ビットが 1）/ crc32
+		"07 00 00 00  01 00 00 00  00 13 30 01 32 20 03 30  a4 42 50 8a",
 		// インデックス: ブロック数=1 / lastKey="b" / offset=0 / length=12 / crc32
 		"01  01 62  00  0c  ad ea 1b 01",
-		// フッター: indexOffset=12 / indexLength=9 / bloom=0,0 / entryCount=2 / version=1 / "GOSSTBL1"
-		"0c 00 00 00 00 00 00 00  09 00 00 00 00 00 00 00",
-		"00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00",
+		// フッター: indexOffset=32 / indexLength=9 / bloomOffset=12 / bloomLength=20 / entryCount=2 / version=1 / "GOSSTBL1"
+		"20 00 00 00 00 00 00 00  09 00 00 00 00 00 00 00",
+		"0c 00 00 00 00 00 00 00  14 00 00 00 00 00 00 00",
 		"02 00 00 00 00 00 00 00  01 00 00 00  47 4f 53 53 54 42 4c 31",
 	}, " ")
 	wantBytes, err := hex.DecodeString(strings.ReplaceAll(want, " ", ""))
@@ -158,8 +161,17 @@ func TestWriterStructure(t *testing.T) {
 	if f.entryCount != n {
 		t.Errorf("entryCount = %d, want %d", f.entryCount, n)
 	}
-	if f.bloomOffset != 0 || f.bloomLength != 0 {
-		t.Errorf("Bloom の欄は Day 8 まで 0: offset=%d length=%d", f.bloomOffset, f.bloomLength)
+	if f.bloomOffset+f.bloomLength != f.indexOffset {
+		t.Errorf("Bloom の終わり = %d, indexOffset = %d（隙間なく並ぶ）", f.bloomOffset+f.bloomLength, f.indexOffset)
+	}
+	filter, err := bloom.Decode(data[f.bloomOffset : f.bloomOffset+f.bloomLength])
+	if err != nil {
+		t.Fatalf("Bloom filter が読めない: %v", err)
+	}
+	for _, e := range entries {
+		if !filter.MayContain(bloom.Hash(e.Key)) {
+			t.Fatalf("%q（kind=%d）が Bloom filter に登録されていない", e.Key, e.Kind)
+		}
 	}
 	if got := f.indexOffset + f.indexLength + FooterSize; got != uint64(len(data)) {
 		t.Errorf("インデックス + フッター の終わり = %d, ファイルの長さ = %d", got, len(data))
@@ -184,8 +196,8 @@ func TestWriterStructure(t *testing.T) {
 		}
 		all = append(all, b.entries...)
 	}
-	if next != f.indexOffset {
-		t.Errorf("最後のブロックの終わり = %d, indexOffset = %d", next, f.indexOffset)
+	if next != f.bloomOffset {
+		t.Errorf("最後のブロックの終わり = %d, bloomOffset = %d（ブロックの直後に Bloom filter）", next, f.bloomOffset)
 	}
 
 	// 中身：渡した順・渡した内容のまま（tombstone も残っている）

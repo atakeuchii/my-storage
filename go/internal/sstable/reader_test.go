@@ -179,3 +179,41 @@ func TestReaderCorrupt(t *testing.T) {
 		}
 	})
 }
+
+// ---- Bloom filter：無いキーの Get ではブロックを読まない ----
+
+func TestReaderBloomSkipsMissingKeys(t *testing.T) {
+	r, _ := openSample(t)
+
+	// 1. 無いキーを 1,000 回 Get する。キーの範囲の内側（key0000x〜key0999x）にあるので、
+	//    Bloom filter が無ければ、インデックスで選んだブロックを毎回読むことになる
+	const queries = 1000
+	for i := range queries {
+		if _, ok, err := r.Get(fmt.Appendf(nil, "key%04dx", i)); err != nil || ok {
+			t.Fatalf("key%04dx: ok=%v err=%v", i, ok, err)
+		}
+	}
+	s := r.Stats()
+	t.Logf("無いキー %d 回: BloomSkips=%d, BlockReads=%d", queries, s.BloomSkips, s.BlockReads)
+	if s.BloomSkips+s.BlockReads != queries {
+		t.Errorf("BloomSkips + BlockReads = %d, want %d（どちらか一方になる）", s.BloomSkips+s.BlockReads, queries)
+	}
+	if s.BlockReads > queries/20 { // 偽陽性率 約 1% なので、5% を超えたらおかしい
+		t.Errorf("BlockReads = %d：Bloom filter が効いていない", s.BlockReads)
+	}
+
+	// 2. あるキー（tombstone も含む）は、必ずブロックを読む
+	before := r.Stats()
+	for _, e := range sampleEntries()[:100] {
+		if _, ok, err := r.Get(e.Key); err != nil || !ok {
+			t.Fatalf("%s: ok=%v err=%v", e.Key, ok, err)
+		}
+	}
+	after := r.Stats()
+	if after.BloomSkips != before.BloomSkips {
+		t.Errorf("あるキーなのに Bloom filter で飛ばされた（偽陰性）: %d 回", after.BloomSkips-before.BloomSkips)
+	}
+	if after.BlockReads-before.BlockReads != 100 {
+		t.Errorf("BlockReads の増え方 = %d, want 100", after.BlockReads-before.BlockReads)
+	}
+}

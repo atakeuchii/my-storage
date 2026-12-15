@@ -8,8 +8,10 @@ import (
 	"hash/crc32"
 	"os"
 	"slices"
+	"sync/atomic"
 
 	"github.com/atakeuchii/my-storage/go/internal/base"
+	"github.com/atakeuchii/my-storage/go/internal/bloom"
 	"github.com/atakeuchii/my-storage/go/internal/encoding"
 )
 
@@ -21,7 +23,22 @@ var ErrCorrupt = errors.New("sstable: corrupt table")
 type Reader struct {
 	f          *os.File
 	index      []indexEntry
+	filter     *bloom.Filter // Bloom filter（無い古い形式なら nil）
 	entryCount uint64
+
+	blockReads atomic.Int64 // ブロックをディスクから読んだ回数
+	bloomSkips atomic.Int64 // Bloom filter のおかげで、Get でブロックを読まずに済んだ回数
+}
+
+// Stats は Reader の統計。
+type Stats struct {
+	BlockReads int64 // ブロックをディスクから読んだ回数
+	BloomSkips int64 // Bloom filter で「絶対に無い」と分かり、読まずに済んだ回数
+}
+
+// Stats は、これまでの統計を返す。
+func (r *Reader) Stats() Stats {
+	return Stats{BlockReads: r.blockReads.Load(), BloomSkips: r.bloomSkips.Load()}
 }
 
 // Open は path の SSTable を開き、フッターとインデックスを読み込む。
