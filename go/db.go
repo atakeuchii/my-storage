@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/atakeuchii/my-storage/go/internal/base"
+	"github.com/atakeuchii/my-storage/go/internal/manifest"
 	"github.com/atakeuchii/my-storage/go/internal/memtable"
 	"github.com/atakeuchii/my-storage/go/internal/sstable"
 	"github.com/atakeuchii/my-storage/go/internal/wal"
@@ -79,6 +80,7 @@ type DB struct {
 	mem      *memtable.Memtable // いま書き込み中の memtable
 	wal      *wal.Writer        // mem の中身を記録している WAL
 	walNum   uint64             // wal のファイル番号
+	nextNum  uint64             // 次に使うファイル番号（WAL と SSTable で共通）  ← 追加
 	imm      []immutable        // immutables。imm[0] が一番新しい
 	tables   []table            // SSTable。tables[0] が一番新しい
 	recovery RecoveryInfo
@@ -133,7 +135,7 @@ func (db *DB) maybeSwitchLocked() error {
 // db.mu を持った状態で呼ぶ。
 func (db *DB) switchMemtableLocked() error {
 	// 新しいWALを先に作る
-	next := db.walNum + 1
+	next := db.allocFileNumLocked()
 	w, err := wal.Create(filepath.Join(db.dir, walFileName(next)), db.opts.syncEvery)
 	if err != nil {
 		return err
@@ -169,16 +171,28 @@ func (db *DB) flushOldestLocked() error {
 	if err := sstable.WriteFile(path, sstable.DefaultBlockSize, oldest.mem.Scan(nil, nil)); err != nil {
 		return err
 	}
-
-	// 開いて、読める層の先頭(一番新しいSSTable)に加える
 	r, err := sstable.Open(path)
 	if err != nil {
 		return err
 	}
-	db.tables = append([]table{{r: r, num: oldest.walNum}}, db.tables...)
 
-	// immutableを外し、WALを消す
+	// 台帳を更新する。ここで初めて、新しい SSTable が「有効」になる。
+	// oldest を外した後に残る一番古い WAL が、新しい logNum になる。
+	tables := append([]table{{r: r, num: oldest.walNum}}, db.tables...)
+	logNum := db.walNum
+	if len(db.imm) >= 2 {
+		logNum = db.imm[len(db.imm)-2].walNum
+	}
+	if err := db.saveManifestLocked(tables, logNum); err != nil {
+		r.Close()
+		return err
+	}
+
+	// 読める層に加え、immutable を外す
+	db.tables = tables
 	db.imm = db.imm[:len(db.imm)-1]
+
+	// flush 済みの WAL を消す
 	if err := os.Remove(filepath.Join(db.dir, walFileName(oldest.walNum))); err != nil {
 		return err
 	}
@@ -214,9 +228,13 @@ func Open(dir string, opts ...Option) (*DB, error) {
 		return nil, err
 	}
 
-	// 書きかけの.tmpを消し、残っているSSTableを開く
+	// 台帳を読み、書きかけの .tmp と孤児の SSTable を消して、台帳にある SSTable を開く
+	m, found, err := manifest.Load(dir)
+	if err != nil {
+		return nil, err
+	}
 	db := &DB{dir: dir, opts: o}
-	if err := db.openTables(); err != nil {
+	if err := db.openTables(m, found); err != nil {
 		return nil, err
 	}
 	ok := false
@@ -227,19 +245,23 @@ func Open(dir string, opts ...Option) (*DB, error) {
 	}()
 
 	// flush 済みの WAL を消し、残りの WAL の番号を得る
-	nums, err := db.liveWALs()
+	nums, err := db.liveWALs(m.LogNum)
 	if err != nil {
 		return nil, err
 	}
 
 	// WAL が1本も無ければ、新しい WAL を作って終わり
 	if len(nums) == 0 {
-		num := db.nextFileNum()
+		num := db.allocFileNumLocked()
 		w, err := wal.Create(filepath.Join(dir, walFileName(num)), o.syncEvery)
 		if err != nil {
 			return nil, err
 		}
 		db.mem, db.wal, db.walNum = memtable.New(), w, num
+		if err := db.saveManifestLocked(db.tables, db.walNum); err != nil {
+			db.wal.Close()
+			return nil, err
+		}
 		ok = true
 		return db, nil
 	}
@@ -283,15 +305,21 @@ func Open(dir string, opts ...Option) (*DB, error) {
 		db.wal.Close()
 		return nil, err
 	}
+	// flush するものが無くても、台帳に今の状態（nextFileNum など）を書いておく
+	if err := db.saveManifestLocked(db.tables, db.walNum); err != nil {
+		db.wal.Close()
+		return nil, err
+	}
 	ok = true
 	return db, nil
 }
 
-// openTables は、書きかけの一時ファイルを消し、残っている SSTable を新しい順に開く。
-func (db *DB) openTables() error {
+// openTables は、書きかけの一時ファイルと、台帳に無い SSTable（孤児）を消し、
+// 台帳にある SSTable を台帳の順（新しい順）に開く。次に使うファイル番号もここで決める。
+func (db *DB) openTables(m manifest.Manifest, found bool) error {
 	tmps, err := filepath.Glob(filepath.Join(db.dir, "*"+sstable.TempSuffix))
 	if err != nil {
-		return nil
+		return err
 	}
 	for _, p := range tmps {
 		if err := os.Remove(p); err != nil {
@@ -299,19 +327,45 @@ func (db *DB) openTables() error {
 		}
 	}
 
-	nums, err := listSSTables(db.dir)
+	ssts, err := listSSTables(db.dir)
 	if err != nil {
 		return err
 	}
-	for _, num := range nums {
+	if !found && len(ssts) > 0 {
+		// 台帳が無いのに SSTable がある。全部を孤児として消すと、データを失う。
+		return fmt.Errorf("%w: %s が無いのに SSTable が %d 枚ある", manifest.ErrCorrupt, manifest.FileName, len(ssts))
+	}
+	wals, err := listWALs(db.dir)
+	if err != nil {
+		return err
+	}
+
+	// 次の番号は、台帳の値と、ディレクトリにある一番大きい番号 + 1 の大きい方。
+	// （台帳を更新する前に WAL を作って落ちた場合でも、番号が重ならない）
+	db.nextNum = max(m.NextFileNum, 1)
+	for _, num := range slices.Concat(ssts, wals) {
+		db.nextNum = max(db.nextNum, num+1)
+	}
+
+	// 台帳に無い SSTable は孤児なので消す
+	for _, num := range ssts {
+		if !slices.Contains(m.Tables, num) {
+			if err := os.Remove(filepath.Join(db.dir, sstFileName(num))); err != nil {
+				return err
+			}
+		}
+	}
+
+	// 台帳の順（tables[0] が一番新しい）に開く
+	for _, num := range m.Tables {
 		r, err := sstable.Open(filepath.Join(db.dir, sstFileName(num)))
 		if err != nil {
 			db.closeTables()
 			return err
 		}
-		db.tables = append([]table{{r: r, num: num}}, db.tables...)
+		db.tables = append(db.tables, table{r: r, num: num})
 	}
-	return nil
+	return sstable.SyncDir(db.dir)
 }
 
 // closeTables は開いている SSTable をすべて閉じる。
@@ -322,29 +376,37 @@ func (db *DB) closeTables() {
 	db.tables = nil
 }
 
-// maxTableNum は、一番新しい SSTable の番号を返す（無ければ 0）。
-func (db *DB) maxTableNum() uint64 {
-	if len(db.tables) == 0 {
-		return 0
+// allocFileNumLocked は、新しいファイル番号を1つ払い出す。
+func (db *DB) allocFileNumLocked() uint64 {
+	num := db.nextNum
+	db.nextNum++
+	return num
+}
+
+// saveManifestLocked は、tables（新しい順）と logNum を台帳に書く。
+func (db *DB) saveManifestLocked(tables []table, logNum uint64) error {
+	nums := make([]uint64, len(tables))
+	for i, t := range tables {
+		nums[i] = t.num
 	}
-	return db.tables[0].num
+	return manifest.Save(db.dir, manifest.Manifest{
+		Version:     manifest.CurrentVersion,
+		NextFileNum: db.nextNum,
+		LogNum:      logNum,
+		Tables:      nums,
+	})
 }
 
-// nextFileNum は、新しく作る WAL の番号（既存の SSTable より大きい番号）を返す。
-func (db *DB) nextFileNum() uint64 {
-	return db.maxTableNum() + 1
-}
-
-// liveWALs は、まだ flush されていない WAL の番号を古い順に返す。
-// 一番新しい SSTable の番号以下の WAL は flush 済みなので、ここで消す（判断② 3）。
-func (db *DB) liveWALs() ([]uint64, error) {
+// liveWALs は、まだ flush されていない WAL（番号が logNum 以上）の番号を古い順に返す。
+// logNum より小さい WAL は flush 済みなので、ここで消す。
+func (db *DB) liveWALs(logNum uint64) ([]uint64, error) {
 	nums, err := listWALs(db.dir)
 	if err != nil {
 		return nil, err
 	}
 	var live []uint64
 	for _, num := range nums {
-		if num <= db.maxTableNum() {
+		if num < logNum {
 			if err := os.Remove(filepath.Join(db.dir, walFileName(num))); err != nil {
 				return nil, err
 			}
